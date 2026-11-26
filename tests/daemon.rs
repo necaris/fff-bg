@@ -241,17 +241,51 @@ fn unknown_method_returns_error_with_id() {
 }
 
 #[test]
-fn invalid_search_params_return_error_with_id() {
+fn invalid_params_return_error_with_id() {
     let dir = test_tree("badparams");
     let mut daemon = Daemon::spawn(&dir);
 
+    // Wrong type for a known field.
     let resp = daemon.request("search", 6, Some(json!({"query": 123})));
     assert_eq!(resp["id"], 6);
     assert!(resp["error"].is_string());
 
-    let resp = daemon.request("search", 7, Some(json!({})));
+    // Unknown grep mode: the wire enum rejects it rather than silently falling back.
+    let resp = daemon.request("grep", 7, Some(json!({"query": "x", "mode": "bogus"})));
     assert_eq!(resp["id"], 7);
-    assert!(resp["error"].as_str().unwrap().contains("query"));
+    let error = resp["error"].as_str().expect("error should be a string");
+    assert!(
+        error.contains("plain"),
+        "error should list the valid modes: {error}"
+    );
+
+    cleanup(&dir);
+}
+
+#[test]
+fn omitted_params_fall_back_to_defaults() {
+    let dir = test_tree("defaults");
+    let mut daemon = Daemon::spawn(&dir);
+    daemon.wait_for_scan(3);
+
+    // No params at all: empty query matches everything (ranked by frecency).
+    let resp = daemon.request("search", 8, None);
+    assert_eq!(resp["id"], 8);
+    let items = resp["result"]["items"]
+        .as_array()
+        .expect("items should be an array");
+    assert!(
+        items.iter().any(|i| i["relative_path"] == "alpha.rs"),
+        "empty query should match every file: {items:?}"
+    );
+
+    // Grep with no params: empty pattern matches nothing, but it is not an error.
+    let resp = daemon.request("grep", 9, None);
+    assert_eq!(resp["id"], 9);
+    assert!(resp.get("error").is_none());
+    assert!(resp["result"]["items"]
+        .as_array()
+        .is_some_and(|i| i.is_empty()));
 
     cleanup(&dir);
 }

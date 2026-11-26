@@ -8,6 +8,9 @@
 //!
 //! Methods: search | grep | health | shutdown
 //!
+//! Params are optional throughout: omitted fields take the daemon defaults, and
+//! an empty search query matches every file.
+//!
 //! Usage: fff-bg [base_path]
 //! Frecency and query-history tracking are on by default. The LMDB databases
 //! live in $XDG_DATA_HOME/fff-bg/ (~/.local/share/fff-bg/); override the
@@ -52,46 +55,88 @@ enum Method {
     Shutdown(#[serde(default)] EmptyParams),
 }
 
+/// Defaults sit at container level so that every field is optional: a request
+/// that omits `params`, or omits fields within it, gets the values below. An
+/// empty query is deliberate — it matches every file, ranked by frecency.
 #[derive(Debug, Deserialize)]
+#[serde(default)]
 struct SearchParams {
     query: String,
-    #[serde(default)]
     current_file: Option<String>,
-    #[serde(default = "default_page_size")]
     page_size: usize,
-    #[serde(default)]
     page_index: usize,
-    #[serde(default = "default_combo_boost")]
     combo_boost_multiplier: i32,
-    #[serde(default = "default_min_combo")]
     min_combo_count: u32,
 }
 
+impl Default for SearchParams {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            current_file: None,
+            page_size: 50,
+            page_index: 0,
+            combo_boost_multiplier: 100,
+            min_combo_count: 3,
+        }
+    }
+}
+
+/// Wire form of [`GrepMode`], which derives `Default` but not `Deserialize`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum GrepModeParam {
+    Plain,
+    Regex,
+    Fuzzy,
+}
+
+impl From<GrepModeParam> for GrepMode {
+    fn from(mode: GrepModeParam) -> Self {
+        match mode {
+            GrepModeParam::Plain => GrepMode::PlainText,
+            GrepModeParam::Regex => GrepMode::Regex,
+            GrepModeParam::Fuzzy => GrepMode::Fuzzy,
+        }
+    }
+}
+
+/// Container-level defaults, as for [`SearchParams`]. An empty query is
+/// match-nothing here, so `{"method": "grep"}` returns no items.
 #[derive(Debug, Deserialize)]
+#[serde(default)]
 struct GrepParams {
     query: String,
-    #[serde(default = "default_grep_mode")]
-    mode: String, // "plain" | "regex" | "fuzzy"
-    #[serde(default = "default_max_file_size")]
+    mode: GrepModeParam,
     max_file_size: u64,
-    #[serde(default = "default_max_matches_per_file")]
     max_matches_per_file: u32,
-    #[serde(default)]
     smart_case: bool,
-    #[serde(default)]
     file_offset: u32,
-    #[serde(default = "default_page_limit")]
     page_limit: u32,
-    #[serde(default)]
     time_budget_ms: u64,
-    #[serde(default)]
     enforce_time_budget: bool,
-    #[serde(default)]
     before_context: u32,
-    #[serde(default)]
     after_context: u32,
-    #[serde(default)]
     classify_definitions: bool,
+}
+
+impl Default for GrepParams {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            mode: GrepModeParam::Plain,
+            max_file_size: 10 * 1024 * 1024,
+            max_matches_per_file: 200,
+            smart_case: false,
+            file_offset: 0,
+            page_limit: 50,
+            time_budget_ms: 0,
+            enforce_time_budget: false,
+            before_context: 0,
+            after_context: 0,
+            classify_definitions: false,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -150,28 +195,6 @@ struct HealthResponse {
     is_scanning: bool,
     frecency_db: String,
     query_db: String,
-}
-
-fn default_page_size() -> usize {
-    50
-}
-fn default_combo_boost() -> i32 {
-    100
-}
-fn default_min_combo() -> u32 {
-    3
-}
-fn default_grep_mode() -> String {
-    "plain".to_string()
-}
-fn default_max_file_size() -> u64 {
-    10 * 1024 * 1024
-}
-fn default_max_matches_per_file() -> u32 {
-    200
-}
-fn default_page_limit() -> u32 {
-    50
 }
 
 fn default_db_path(file_name: &str) -> PathBuf {
@@ -309,11 +332,7 @@ impl Worker {
         let picker_guard = self.get_picker()?;
         let picker = picker_guard.as_ref().context("Picker not initialized")?;
 
-        let mode = match params.mode.as_str() {
-            "regex" => GrepMode::Regex,
-            "fuzzy" => GrepMode::Fuzzy,
-            _ => GrepMode::PlainText,
-        };
+        let mode = params.mode.into();
 
         let parsed = QueryParser::default().parse(&params.query);
         let results = picker.grep(
