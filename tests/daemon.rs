@@ -63,7 +63,11 @@ impl Daemon {
             }
         });
 
-        Self { child: Some(child), stdin, lines: rx }
+        Self {
+            child: Some(child),
+            stdin,
+            lines: rx,
+        }
     }
 
     fn request(&mut self, method: &str, id: u64, params: Option<Value>) -> Value {
@@ -130,10 +134,20 @@ fn health_reports_minimal_shape() {
     assert!(result["indexed_files"].is_u64());
     assert!(result["is_scanning"].is_boolean());
     // Frecency and query tracking are on by default; health reports the locations.
-    let frecency_db = result["frecency_db"].as_str().expect("frecency_db should be a string");
-    let query_db = result["query_db"].as_str().expect("query_db should be a string");
-    assert!(std::path::Path::new(frecency_db).exists(), "LMDB dir should be created: {frecency_db}");
-    assert!(std::path::Path::new(query_db).exists(), "LMDB dir should be created: {query_db}");
+    let frecency_db = result["frecency_db"]
+        .as_str()
+        .expect("frecency_db should be a string");
+    let query_db = result["query_db"]
+        .as_str()
+        .expect("query_db should be a string");
+    assert!(
+        std::path::Path::new(frecency_db).exists(),
+        "LMDB dir should be created: {frecency_db}"
+    );
+    assert!(
+        std::path::Path::new(query_db).exists(),
+        "LMDB dir should be created: {query_db}"
+    );
 
     cleanup(&dir);
 }
@@ -145,7 +159,10 @@ fn health_works_without_params() {
 
     let resp = daemon.request_without_id("health");
     assert!(resp["id"].is_null());
-    assert_eq!(resp["result"]["version"].as_str().map(str::is_empty), Some(false));
+    assert_eq!(
+        resp["result"]["version"].as_str().map(str::is_empty),
+        Some(false)
+    );
 
     cleanup(&dir);
 }
@@ -163,7 +180,9 @@ fn search_finds_file_after_scan() {
     );
     assert_eq!(resp["id"], 2);
     let result = &resp["result"];
-    let items = result["items"].as_array().expect("items should be an array");
+    let items = result["items"]
+        .as_array()
+        .expect("items should be an array");
     assert!(
         items.iter().any(|i| i["relative_path"] == "zzz_marker.rs"),
         "expected zzz_marker.rs in results: {items:?}"
@@ -188,10 +207,15 @@ fn grep_finds_content_with_ranges() {
         Some(json!({"query": "zzz_marker_function", "mode": "plain", "page_limit": 5})),
     );
     assert_eq!(resp["id"], 3);
-    let items = resp["result"]["items"].as_array().expect("items should be an array");
+    let items = resp["result"]["items"]
+        .as_array()
+        .expect("items should be an array");
     assert!(!items.is_empty(), "expected at least one grep match");
     let first = &items[0];
-    assert!(first["line_content"].as_str().unwrap().contains("zzz_marker_function"));
+    assert!(first["line_content"]
+        .as_str()
+        .unwrap()
+        .contains("zzz_marker_function"));
     assert_eq!(first["line_number"], 1);
     assert!(!first["match_ranges"].as_array().unwrap().is_empty());
     assert_eq!(first["relative_path"], "zzz_marker.rs");
@@ -207,7 +231,10 @@ fn unknown_method_returns_error_with_id() {
     let resp = daemon.request("bogus", 5, Some(json!({})));
     assert_eq!(resp["id"], 5);
     let error = resp["error"].as_str().expect("error should be a string");
-    assert!(error.contains("bogus"), "error should name the method: {error}");
+    assert!(
+        error.contains("bogus"),
+        "error should name the method: {error}"
+    );
     assert!(resp.get("result").is_none());
 
     cleanup(&dir);
@@ -257,7 +284,8 @@ fn id_is_echoed_verbatim() {
     assert!(resp["error"].is_string());
 
     // Arbitrary JSON as the id, verbatim in the response.
-    let resp = daemon.request_raw(r#"{"id": {"nested": true, "n": 3}, "method": "health", "params": {}}"#);
+    let resp =
+        daemon.request_raw(r#"{"id": {"nested": true, "n": 3}, "method": "health", "params": {}}"#);
     assert_eq!(resp["id"], json!({"nested": true, "n": 3}));
 
     // Absent id echoes as null.

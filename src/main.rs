@@ -196,7 +196,9 @@ fn env_flag(name: &str) -> bool {
 }
 
 fn git_status_name(status: Option<impl std::fmt::Debug>) -> String {
-    status.map(|s| format!("{s:?}")).unwrap_or_else(|| "unknown".to_string())
+    status
+        .map(|s| format!("{s:?}"))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 struct Worker {
@@ -215,8 +217,12 @@ impl Worker {
 
         let frecency_db = db_path("FFF_BG_FRECENCY_DB", "frecency.lmdb");
         let query_db = db_path("FFF_BG_QUERY_DB", "queries.lmdb");
-        shared_frecency.init(FrecencyTracker::open(&frecency_db).context("Failed to open frecency database")?)?;
-        query_tracker.init(QueryTracker::open(&query_db).context("Failed to open query tracker database")?)?;
+        shared_frecency.init(
+            FrecencyTracker::open(&frecency_db).context("Failed to open frecency database")?,
+        )?;
+        query_tracker.init(
+            QueryTracker::open(&query_db).context("Failed to open query tracker database")?,
+        )?;
 
         let opts = FilePickerOptions {
             base_path: base_path.to_string_lossy().to_string(),
@@ -244,7 +250,9 @@ impl Worker {
     }
 
     fn get_picker(&self) -> Result<RwLockReadGuard<'_, Option<FilePicker>>> {
-        self.shared_picker.read().context("Failed to acquire picker lock")
+        self.shared_picker
+            .read()
+            .context("Failed to acquire picker lock")
     }
 
     fn search(&self, params: SearchParams) -> Result<SearchResponse> {
@@ -252,7 +260,10 @@ impl Worker {
         let picker = picker_guard.as_ref().context("Picker not initialized")?;
 
         let parsed = QueryParser::default().parse(&params.query);
-        let qt_guard = self.query_tracker.read().context("Failed to acquire query tracker")?;
+        let qt_guard = self
+            .query_tracker
+            .read()
+            .context("Failed to acquire query tracker")?;
 
         let results = picker.fuzzy_search(
             &parsed,
@@ -274,18 +285,16 @@ impl Worker {
             .items
             .iter()
             .filter(|item| !item.is_deleted())
-            .map(|item| {
-                FileMatch {
-                    relative_path: item.relative_path(picker),
-                    file_name: item.file_name(picker),
-                    size: item.size,
-                    modified: item.modified,
-                    git_status: git_status_name(item.git_status),
-                    is_binary: item.is_binary(),
-                    total_frecency_score: item.total_frecency_score(),
-                    access_frecency_score: item.access_frecency_score,
-                    modification_frecency_score: item.modification_frecency_score,
-                }
+            .map(|item| FileMatch {
+                relative_path: item.relative_path(picker),
+                file_name: item.file_name(picker),
+                size: item.size,
+                modified: item.modified,
+                git_status: git_status_name(item.git_status),
+                is_binary: item.is_binary(),
+                total_frecency_score: item.total_frecency_score(),
+                access_frecency_score: item.access_frecency_score,
+                modification_frecency_score: item.modification_frecency_score,
             })
             .collect();
 
@@ -360,7 +369,11 @@ impl Worker {
     }
 
     fn health(&self) -> HealthResponse {
-        let (indexed_files, is_scanning) = match self.get_picker().ok().and_then(|g| g.as_ref().map(|p| p.get_scan_progress())) {
+        let (indexed_files, is_scanning) = match self
+            .get_picker()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.get_scan_progress()))
+        {
             Some(progress) => (progress.scanned_files_count, progress.is_scanning),
             None => (0, false),
         };
@@ -381,9 +394,7 @@ fn handle_line(worker: &Worker, line: &str) -> Option<Value> {
     let mut req: Request = match serde_json::from_str(line) {
         Ok(r) => r,
         // The only failure that can't carry an id: the line isn't an object envelope.
-        Err(e) => {
-            return Some(json!({"id": Value::Null, "error": format!("Invalid JSON: {e}")}))
-        }
+        Err(e) => return Some(json!({"id": Value::Null, "error": format!("Invalid JSON: {e}")})),
     };
     req.payload.entry("params").or_insert_with(|| json!({}));
 
@@ -415,7 +426,7 @@ fn main() -> Result<()> {
         .nth(1)
         .map(PathBuf::from)
         .map(Ok)
-        .unwrap_or_else(|| std::env::current_dir())
+        .unwrap_or_else(std::env::current_dir)
         .context("Failed to determine current directory")?;
 
     let worker = Worker::new(base_path)?;

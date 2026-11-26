@@ -1,0 +1,55 @@
+# prek config — docs: https://prek.j178.dev
+# Install once:  prek install        (shims `git commit`)
+# Run manually:  prek run            (changed files)
+#                prek run --all-files
+#
+# Note: colocated jj history operations (jj commit/new) do not fire git hooks —
+# run `prek run` before pushing.
+#
+# The cargo hooks below call cargo from PATH. They use the toolchain pinned in
+# rust-toolchain.toml only if PATH resolves cargo to the rustup shim; see that
+# file for the caveat.
+
+minimum_prek_version = "0.4.10"
+
+[[repos]]
+repo = "builtin"
+
+[[repos.hooks]]
+id = "trailing-whitespace"
+
+[[repos.hooks]]
+id = "end-of-file-fixer"
+
+[[repos.hooks]]
+id = "check-toml"
+
+[[repos.hooks]]
+id = "check-merge-conflict"
+
+[[repos.hooks]]
+id = "check-added-large-files"
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+# Rewrites files, so a run that changes anything fails with the file modified.
+# Run `cargo fmt --all` to settle it. Use `--check` instead if this hook ever
+# needs to run in CI as a pure gate.
+id = "cargo-fmt"
+name = "cargo fmt"
+language = "system"
+entry = "cargo fmt --all"
+types = ["rust"]
+pass_filenames = false
+
+[[repos.hooks]]
+# Builds the crate, so this is the slow hook; move it to pre-push (stages =
+# ["pre-push"], plus default_install_hook_types) if commits start to drag.
+id = "cargo-clippy"
+name = "cargo clippy"
+language = "system"
+entry = "cargo clippy --all-targets -- -D warnings"
+types = ["rust"]
+pass_filenames = false

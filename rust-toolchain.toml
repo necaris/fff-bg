@@ -1,0 +1,10 @@
+# Pinned so that rustfmt and clippy produce identical output on every machine,
+# and so that the two components the hooks need are always installed.
+#
+# Only rustup reads this file. A cargo that PATH resolves straight out of
+# ~/.rustup/toolchains/<channel>/bin is not a rustup shim and ignores the pin;
+# check with `rustup show active-toolchain`.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"
