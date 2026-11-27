@@ -3,6 +3,7 @@ name = "fff-bg"
 version = "0.1.0"
 edition = "2021"
 description = "fff as a daemon: one step lighter than MCP"
+license = "MIT"
 
 [dependencies]
 fff = { package = "fff-search", version = "0.11", default-features = false, features = ["ripgrep", "definitions", "mimalloc-collect"] }

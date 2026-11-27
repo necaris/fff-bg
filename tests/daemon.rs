@@ -1,10 +1,12 @@
 //! Black-box integration tests for the fff-bg daemon.
-//! Spawns the real binary and speaks the JSON-lines protocol over stdio.
+//! Spawns the real binary with `--socket` and speaks the JSON-lines protocol
+//! over a Unix socket, exactly like the maki plugin does (one connection per
+//! request; this harness reuses one connection when convenient).
 
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -28,80 +30,113 @@ fn test_tree(tag: &str) -> PathBuf {
     dir
 }
 
+/// Socket/state dir for one test daemon instance.
+fn socket_dir(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("fff-bg-sock-{}-{tag}", std::process::id()))
+}
+
 struct Daemon {
     child: Option<Child>,
-    stdin: ChildStdin,
-    lines: mpsc::Receiver<String>,
+    socket: PathBuf,
+    state_dir: PathBuf,
 }
 
 impl Daemon {
-    fn spawn(base_path: &PathBuf) -> Self {
+    fn spawn(base_path: &Path) -> Self {
+        Self::spawn_with(base_path, |_| {})
+    }
+
+    /// Spawn with the socket path pre-occupied by a stale socket file the
+    /// daemon must replace before binding.
+    fn spawn_with_stale_socket(base_path: &Path) -> Self {
+        Self::spawn_with(base_path, |socket| {
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            drop(listener);
+            assert!(socket.exists());
+        })
+    }
+
+    fn spawn_with(base_path: &Path, prepare_socket: impl FnOnce(&Path)) -> Self {
         let db_dir = db_sibling(base_path);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fff-bg"))
+        let state_dir = socket_dir(base_path.file_name().unwrap().to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&state_dir);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let socket = state_dir.join("fff.sock");
+        prepare_socket(&socket);
+
+        let child = Command::new(env!("CARGO_BIN_EXE_fff-bg"))
+            .arg("--socket")
+            .arg(&socket)
             .arg(base_path)
             .env("FFF_BG_FRECENCY_DB", db_dir.join("frecency.lmdb"))
             .env("FFF_BG_QUERY_DB", db_dir.join("queries.lmdb"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("failed to spawn fff-bg");
 
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                match line {
-                    Ok(line) => {
-                        if tx.send(line).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+        let mut daemon = Self {
+            child: Some(child),
+            socket,
+            state_dir,
+        };
+        daemon.wait_for_socket();
+        daemon
+    }
+
+    fn wait_for_socket(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if UnixStream::connect(&self.socket).is_ok() {
+                return;
+            }
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    panic!("daemon exited before serving (status: {status})");
                 }
             }
-        });
-
-        Self {
-            child: Some(child),
-            stdin,
-            lines: rx,
+            if Instant::now() > deadline {
+                panic!("daemon did not bind {} in time", self.socket.display());
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
-    fn request(&mut self, method: &str, id: u64, params: Option<Value>) -> Value {
+    fn rpc_on(&self, stream: &UnixStream, line: &str) -> Value {
+        let mut writer = stream;
+        writeln!(writer, "{line}").expect("write request");
+        let mut reader = BufReader::new(stream);
+        let mut buf = String::new();
+        reader.read_line(&mut buf).expect("read response");
+        serde_json::from_str(&buf).expect("daemon returned invalid JSON")
+    }
+
+    fn request_raw(&self, line: &str) -> Value {
+        let stream = self.connect();
+        self.rpc_on(&stream, line)
+    }
+
+    fn connect(&self) -> UnixStream {
+        let stream = UnixStream::connect(&self.socket).expect("connect to daemon");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        stream
+    }
+
+    fn request(&self, method: &str, params: Option<Value>) -> Value {
         let req = match params {
-            Some(params) => json!({"id": id, "method": method, "params": params}),
-            None => json!({"id": id, "method": method}),
+            Some(params) => json!({"method": method, "params": params}),
+            None => json!({"method": method, "params": {}}),
         };
-        writeln!(self.stdin, "{req}").unwrap();
-        self.stdin.flush().unwrap();
-        let line = self
-            .lines
-            .recv_timeout(Duration::from_secs(15))
-            .expect("daemon did not respond in time");
-        serde_json::from_str(&line).expect("daemon returned invalid JSON")
+        self.request_raw(&req.to_string())
     }
 
-    fn request_without_id(&mut self, method: &str) -> Value {
-        self.request_raw(&json!({"method": method}).to_string())
-    }
-
-    fn request_raw(&mut self, line: &str) -> Value {
-        writeln!(self.stdin, "{line}").unwrap();
-        self.stdin.flush().unwrap();
-        let line = self
-            .lines
-            .recv_timeout(Duration::from_secs(15))
-            .expect("daemon did not respond in time");
-        serde_json::from_str(&line).expect("daemon returned invalid JSON")
-    }
-
-    fn wait_for_scan(&mut self, min_files: usize) -> Value {
+    fn wait_for_scan(&self, min_files: usize) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let resp = self.request("health", 0, Some(json!({})));
+            let resp = self.request("health", Some(json!({})));
             let indexed = resp["result"]["indexed_files"].as_u64().unwrap_or(0);
             if indexed >= min_files as u64 || Instant::now() > deadline {
                 return resp;
@@ -109,25 +144,47 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+
+    fn shutdown(&mut self) {
+        // Fire the shutdown request in a fresh connection; the daemon exits
+        // without sending a response.
+        if let Ok(stream) = UnixStream::connect(&self.socket) {
+            let mut writer = &stream;
+            let _ = writeln!(writer, r#"{{"method":"shutdown","params":{{}}}}"#);
+            let _ = writer.flush();
+        }
+        if let Some(mut child) = self.child.take() {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
-        let _ = writeln!(self.stdin, r#"{{"id":0,"method":"shutdown"}}"#);
-        let _ = self.stdin.flush();
-        if let Some(mut child) = self.child.take() {
-            let _ = child.wait();
-        }
+        self.shutdown();
+        let _ = std::fs::remove_dir_all(&self.state_dir);
     }
 }
 
 #[test]
 fn health_reports_minimal_shape() {
     let dir = test_tree("health");
-    let mut daemon = Daemon::spawn(&dir);
+    let daemon = Daemon::spawn(&dir);
 
-    let resp = daemon.request("health", 1, Some(json!({})));
-    assert_eq!(resp["id"], 1);
+    let resp = daemon.request("health", Some(json!({})));
     let result = &resp["result"];
     assert_eq!(result["base_path"], dir.to_str().unwrap());
     assert!(result["version"].as_str().is_some_and(|v| !v.is_empty()));
@@ -149,36 +206,52 @@ fn health_reports_minimal_shape() {
         "LMDB dir should be created: {query_db}"
     );
 
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
-fn health_works_without_params() {
+fn missing_params_is_an_error() {
     let dir = test_tree("health-noparams");
-    let mut daemon = Daemon::spawn(&dir);
+    let daemon = Daemon::spawn(&dir);
 
-    let resp = daemon.request_without_id("health");
-    assert!(resp["id"].is_null());
+    let resp = daemon.request_raw(r#"{"method": "health"}"#);
+    let error = resp["error"].as_str().expect("expected an error envelope");
+    assert!(
+        error.contains("params"),
+        "error should mention the missing params: {error}"
+    );
+    assert!(resp.get("result").is_none());
+
+    drop(daemon);
+    cleanup(&dir);
+}
+
+#[test]
+fn health_ok() {
+    let dir = test_tree("health-ok");
+    let daemon = Daemon::spawn(&dir);
+
+    let resp = daemon.request("health", None);
     assert_eq!(
         resp["result"]["version"].as_str().map(str::is_empty),
         Some(false)
     );
 
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
 fn search_finds_file_after_scan() {
     let dir = test_tree("search");
-    let mut daemon = Daemon::spawn(&dir);
+    let daemon = Daemon::spawn(&dir);
     daemon.wait_for_scan(3);
 
     let resp = daemon.request(
         "search",
-        2,
         Some(json!({"query": "zzz_marker", "combo_boost_multiplier": 200, "min_combo_count": 1})),
     );
-    assert_eq!(resp["id"], 2);
     let result = &resp["result"];
     let items = result["items"]
         .as_array()
@@ -192,21 +265,20 @@ fn search_finds_file_after_scan() {
     assert!(result.get("scores").is_none());
     assert!(result.get("total_dirs").is_none());
 
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
 fn grep_finds_content_with_ranges() {
     let dir = test_tree("grep");
-    let mut daemon = Daemon::spawn(&dir);
+    let daemon = Daemon::spawn(&dir);
     daemon.wait_for_scan(3);
 
     let resp = daemon.request(
         "grep",
-        3,
         Some(json!({"query": "zzz_marker_function", "mode": "plain", "page_limit": 5})),
     );
-    assert_eq!(resp["id"], 3);
     let items = resp["result"]["items"]
         .as_array()
         .expect("items should be an array");
@@ -220,16 +292,47 @@ fn grep_finds_content_with_ranges() {
     assert!(!first["match_ranges"].as_array().unwrap().is_empty());
     assert_eq!(first["relative_path"], "zzz_marker.rs");
 
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
-fn unknown_method_returns_error_with_id() {
-    let dir = test_tree("unknown");
-    let mut daemon = Daemon::spawn(&dir);
+fn grep_fuzzy_mode_matches_typo() {
+    let dir = test_tree("fuzzy");
+    let daemon = Daemon::spawn(&dir);
+    daemon.wait_for_scan(3);
 
-    let resp = daemon.request("bogus", 5, Some(json!({})));
-    assert_eq!(resp["id"], 5);
+    // "zzz_marker_fuction" (typo, missing n) must not match in plain mode,
+    // but fuzzy mode should.
+    let plain = daemon.request(
+        "grep",
+        Some(json!({"query": "zzz_marker_fuction", "mode": "plain", "page_limit": 5})),
+    );
+    assert_eq!(
+        plain["result"]["items"].as_array().map(|a| a.len()),
+        Some(0)
+    );
+
+    let fuzzy = daemon.request(
+        "grep",
+        Some(json!({"query": "zzz_marker_fuction", "mode": "fuzzy", "page_limit": 5})),
+    );
+    let items = fuzzy["result"]["items"].as_array().expect("items array");
+    assert!(
+        !items.is_empty(),
+        "fuzzy mode should match through the typo: {fuzzy}"
+    );
+
+    drop(daemon);
+    cleanup(&dir);
+}
+
+#[test]
+fn unknown_method_returns_error() {
+    let dir = test_tree("unknown");
+    let daemon = Daemon::spawn(&dir);
+
+    let resp = daemon.request("bogus", Some(json!({})));
     let error = resp["error"].as_str().expect("error should be a string");
     assert!(
         error.contains("bogus"),
@@ -237,40 +340,43 @@ fn unknown_method_returns_error_with_id() {
     );
     assert!(resp.get("result").is_none());
 
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
-fn invalid_params_return_error_with_id() {
+fn invalid_params_return_error() {
     let dir = test_tree("badparams");
-    let mut daemon = Daemon::spawn(&dir);
+    let daemon = Daemon::spawn(&dir);
 
     // Wrong type for a known field.
-    let resp = daemon.request("search", 6, Some(json!({"query": 123})));
-    assert_eq!(resp["id"], 6);
+    let resp = daemon.request("search", Some(json!({"query": 123})));
+    assert!(resp["error"].is_string());
+
+    // Params must be an object.
+    let resp = daemon.request_raw(r#"{"method": "search", "params": 5}"#);
     assert!(resp["error"].is_string());
 
     // Unknown grep mode: the wire enum rejects it rather than silently falling back.
-    let resp = daemon.request("grep", 7, Some(json!({"query": "x", "mode": "bogus"})));
-    assert_eq!(resp["id"], 7);
+    let resp = daemon.request("grep", Some(json!({"query": "x", "mode": "bogus"})));
     let error = resp["error"].as_str().expect("error should be a string");
     assert!(
         error.contains("plain"),
         "error should list the valid modes: {error}"
     );
 
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
-fn omitted_params_fall_back_to_defaults() {
+fn empty_params_fall_back_to_defaults() {
     let dir = test_tree("defaults");
-    let mut daemon = Daemon::spawn(&dir);
+    let daemon = Daemon::spawn(&dir);
     daemon.wait_for_scan(3);
 
-    // No params at all: empty query matches everything (ranked by frecency).
-    let resp = daemon.request("search", 8, None);
-    assert_eq!(resp["id"], 8);
+    // Empty params object: empty query matches everything (ranked by frecency).
+    let resp = daemon.request("search", None);
     let items = resp["result"]["items"]
         .as_array()
         .expect("items should be an array");
@@ -279,75 +385,187 @@ fn omitted_params_fall_back_to_defaults() {
         "empty query should match every file: {items:?}"
     );
 
-    // Grep with no params: empty pattern matches nothing, but it is not an error.
-    let resp = daemon.request("grep", 9, None);
-    assert_eq!(resp["id"], 9);
+    // Grep with empty params: empty pattern matches nothing, but it is not an error.
+    let resp = daemon.request("grep", None);
     assert!(resp.get("error").is_none());
     assert!(resp["result"]["items"]
         .as_array()
         .is_some_and(|i| i.is_empty()));
 
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
-fn malformed_json_returns_error_with_null_id() {
+fn malformed_json_returns_error() {
     let dir = test_tree("badjson");
-    let mut daemon = Daemon::spawn(&dir);
+    let daemon = Daemon::spawn(&dir);
 
     let resp = daemon.request_raw("this is not json");
-    // JSON-RPC parse-error convention: id is null when it can't be determined.
-    assert!(resp["id"].is_null());
-    assert!(resp["error"].as_str().unwrap().contains("Invalid JSON"));
+    assert!(resp["error"].as_str().unwrap().contains("Invalid request"));
+    assert!(resp.get("result").is_none());
 
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
-fn id_is_echoed_verbatim() {
+fn stray_fields_in_request_are_ignored() {
     let dir = test_tree("verbatim");
-    let mut daemon = Daemon::spawn(&dir);
+    let daemon = Daemon::spawn(&dir);
 
-    // String ids (JSON-RPC allows them).
+    // A stale client that still sends a correlation id must be served fine.
     let resp = daemon.request_raw(r#"{"id": "req-abc-123", "method": "health", "params": {}}"#);
-    assert_eq!(resp["id"], "req-abc-123");
+    assert_eq!(resp["result"]["base_path"], dir.to_str().unwrap());
+    assert!(resp.get("id").is_none());
 
-    // Non-integer numbers parse and echo verbatim — the envelope can't fail on id type.
-    let resp = daemon.request_raw(r#"{"id": 4.5, "method": "bogus", "params": {}}"#);
-    assert_eq!(resp["id"], 4.5);
-    assert!(resp["error"].is_string());
-
-    // Arbitrary JSON as the id, verbatim in the response.
-    let resp =
-        daemon.request_raw(r#"{"id": {"nested": true, "n": 3}, "method": "health", "params": {}}"#);
-    assert_eq!(resp["id"], json!({"nested": true, "n": 3}));
-
-    // Absent id echoes as null.
-    let resp = daemon.request_without_id("health");
-    assert!(resp["id"].is_null());
-
+    drop(daemon);
     cleanup(&dir);
 }
 
 #[test]
-fn shutdown_exits_cleanly() {
+fn multiple_requests_on_one_connection() {
+    let dir = test_tree("pipelined");
+    let daemon = Daemon::spawn(&dir);
+
+    let stream = daemon.connect();
+    let first = daemon.rpc_on(&stream, r#"{"method": "health", "params": {}}"#);
+    let second = daemon.rpc_on(&stream, r#"{"method": "health", "params": {}}"#);
+    assert!(first["result"]["version"].is_string());
+    assert!(second["result"]["version"].is_string());
+
+    drop(daemon);
+    cleanup(&dir);
+}
+
+#[test]
+fn shutdown_exits_cleanly_and_removes_socket() {
     let dir = test_tree("shutdown");
     let mut daemon = Daemon::spawn(&dir);
+    let socket = daemon.socket.clone();
 
-    writeln!(daemon.stdin, r#"{{"id":8,"method":"shutdown"}}"#).unwrap();
-    daemon.stdin.flush().unwrap();
-
-    let (tx, rx) = mpsc::channel();
-    let mut child = daemon.child.take().unwrap();
-    std::thread::spawn(move || {
-        let status = child.wait().unwrap();
-        let _ = tx.send(status);
-    });
-
-    let status = rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("daemon did not exit after shutdown");
-    assert!(status.success());
+    daemon.shutdown();
+    assert!(daemon.child.is_none(), "daemon should have exited");
+    assert!(
+        !socket.exists(),
+        "daemon should remove its socket on clean shutdown"
+    );
 
     cleanup(&dir);
+}
+
+#[test]
+fn stale_socket_file_is_replaced() {
+    let dir = test_tree("stales");
+    let daemon = Daemon::spawn_with_stale_socket(&dir);
+
+    let resp = daemon.request("health", Some(json!({})));
+    assert!(resp["result"]["version"].is_string());
+
+    drop(daemon);
+    cleanup(&dir);
+}
+
+#[test]
+fn active_socket_is_not_replaced_by_second_daemon() {
+    let dir = test_tree("active-socket");
+    let daemon = Daemon::spawn(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fff-bg"))
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .arg(&dir)
+        .env("FFF_BG_FRECENCY_DB", db_sibling(&dir).join("frecency.lmdb"))
+        .env("FFF_BG_QUERY_DB", db_sibling(&dir).join("queries.lmdb"))
+        .output()
+        .expect("failed to run second fff-bg");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Another fff-bg is using")
+            || stderr.contains("already accepting connections"),
+        "stderr should explain the active socket: {stderr}"
+    );
+    let resp = daemon.request("health", Some(json!({})));
+    assert!(resp["result"]["version"].is_string());
+
+    drop(daemon);
+    cleanup(&dir);
+}
+
+#[test]
+fn idle_connection_does_not_block_other_requests() {
+    let dir = test_tree("idle-connection");
+    let daemon = Daemon::spawn(&dir);
+    let idle = daemon.connect();
+    let mut writer = &idle;
+    write!(writer, "{{\"method\":").unwrap();
+    writer.flush().unwrap();
+
+    let resp = daemon.request("health", Some(json!({})));
+    assert!(resp["result"]["version"].is_string());
+
+    drop(idle);
+    drop(daemon);
+    cleanup(&dir);
+}
+
+#[test]
+fn oversized_request_line_is_closed() {
+    let dir = test_tree("oversized-request");
+    let daemon = Daemon::spawn(&dir);
+    let mut stream = daemon.connect();
+    let oversized = vec![b'x'; 1024 * 1024 + 1];
+    stream.write_all(&oversized).unwrap();
+
+    let mut response = [0];
+    assert_eq!(stream.read(&mut response).unwrap(), 0);
+
+    drop(daemon);
+    cleanup(&dir);
+}
+
+#[test]
+fn non_socket_file_at_socket_path_is_rejected() {
+    let dir = test_tree("notasocket");
+    let state_dir = socket_dir("notasocket");
+    let _ = std::fs::remove_dir_all(&state_dir);
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let socket = state_dir.join("fff.sock");
+    std::fs::write(&socket, b"i am a regular file").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fff-bg"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg(&dir)
+        .env("FFF_BG_FRECENCY_DB", db_sibling(&dir).join("frecency.lmdb"))
+        .env("FFF_BG_QUERY_DB", db_sibling(&dir).join("queries.lmdb"))
+        .output()
+        .expect("failed to run fff-bg");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not a socket"),
+        "stderr should explain the failure: {stderr}"
+    );
+    // The regular file must not be clobbered.
+    assert_eq!(std::fs::read(&socket).unwrap(), b"i am a regular file");
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+    cleanup(&dir);
+}
+
+#[test]
+fn missing_socket_arg_exits_with_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_fff-bg"))
+        .output()
+        .expect("failed to run fff-bg");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--socket"),
+        "stderr should mention --socket: {stderr}"
+    );
 }

@@ -54,6 +54,7 @@
             # version, so we need to declare the dependency
             buildInputs = [ pkgs.libgit2 ];
             strictDeps = true;
+            meta.license = lib.licenses.mit;
             postCheck = ''
               cargo fmt --all --check
               cargo clippy --all-targets -- -D warnings
