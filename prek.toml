@@ -1,15 +1,3 @@
-# prek config — docs: https://prek.j178.dev
-# Install once:  prek install        (shims `git commit` and `git push`)
-# Run manually:  prek run                    (changed files, pre-commit stage)
-#                prek run --all-files
-#                prek run --stage pre-push   (the slow whole-repo gate)
-#                prek run --stage manual nix-flake-check
-#
-# Note: jj never runs git hooks — neither `jj commit` nor `jj git push` fires
-# them. The shims below therefore cover plain `git commit` / `git push`. For jj,
-# run the gates explicitly: `prek run --all-files` before committing, and
-# `prek run --stage manual nix-flake-check` before pushing.
-#
 # The cargo hooks below call cargo from PATH. They use the toolchain pinned in
 # rust-toolchain.toml only if PATH resolves cargo to the rustup shim; see that
 # file for the caveat.
