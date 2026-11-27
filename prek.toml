@@ -1,16 +1,25 @@
 # prek config — docs: https://prek.j178.dev
-# Install once:  prek install        (shims `git commit`)
-# Run manually:  prek run            (changed files)
+# Install once:  prek install        (shims `git commit` and `git push`)
+# Run manually:  prek run                    (changed files, pre-commit stage)
 #                prek run --all-files
+#                prek run --stage pre-push   (the slow whole-repo gate)
+#                prek run --stage manual nix-flake-check
 #
-# Note: colocated jj history operations (jj commit/new) do not fire git hooks —
-# run `prek run` before pushing.
+# Note: jj never runs git hooks — neither `jj commit` nor `jj git push` fires
+# them. The shims below therefore cover plain `git commit` / `git push`. For jj,
+# run the gates explicitly: `prek run --all-files` before committing, and
+# `prek run --stage manual nix-flake-check` before pushing.
 #
 # The cargo hooks below call cargo from PATH. They use the toolchain pinned in
 # rust-toolchain.toml only if PATH resolves cargo to the rustup shim; see that
 # file for the caveat.
 
 minimum_prek_version = "0.4.10"
+
+# Install both shims. default_stages keeps the local cargo hooks off pre-push,
+# where the Nix check re-runs the same fmt and clippy gates.
+default_install_hook_types = ["pre-commit", "pre-push"]
+default_stages = ["pre-commit"]
 
 [[repos]]
 repo = "builtin"
@@ -45,11 +54,22 @@ types = ["rust"]
 pass_filenames = false
 
 [[repos.hooks]]
-# Builds the crate, so this is the slow hook; move it to pre-push (stages =
-# ["pre-push"], plus default_install_hook_types) if commits start to drag.
+# Fast feedback at commit time.
 id = "cargo-clippy"
 name = "cargo clippy"
 language = "system"
 entry = "cargo clippy --all-targets -- -D warnings"
 types = ["rust"]
+pass_filenames = false
+
+[[repos.hooks]]
+# The slow gate: builds the crate, runs its tests, and re-applies fmt and clippy
+# against the pinned toolchain on a clean machine. Expect a full Rust build on a
+# cold Nix cache.
+id = "nix-flake-check"
+name = "nix flake check"
+language = "system"
+entry = "nix flake check"
+stages = ["pre-push", "manual"]
+always_run = true
 pass_filenames = false
