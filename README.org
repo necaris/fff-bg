@@ -1,0 +1,43 @@
+#+TITLE: fff-bg
+
+*fff-bg* is fff as a daemon: one step lighter than MCP.
+
+It keeps a single fff-search =FilePicker= alive and answers
+fuzzy file search and content grep queries over a Unix socket, so clients
+don't pay fff's startup and indexing cost per query — and don't need an MCP
+round-trip either. The =maki/= plugin uses it to power the =fffind= and
+=ffgrep= tools; anything that can speak the protocol can use it.
+
+* Usage
+
+: fff-bg --socket <path> [base_path]
+
+=base_path= defaults to the current directory. The socket is created fresh on
+every start (a stale socket is unlinked, a live one is an error), locked
+against concurrent daemons, and chmod =0600=.
+
+* Protocol
+
+Newline-delimited JSON, one response per request, no correlation ids —
+connection-per-request pairs them naturally. Connections are handled
+concurrently (max 8); a connection may carry many requests in order.
+
+: {"method": "search", "params": {"query": "foo", "page_size": 20}}
+: {"result": {...}}  or  {"error": "..."}
+
+Methods: =search= (fuzzy file match), =grep= (content search, plain/regex/fuzzy),
+=health=, =shutdown=. All fields in =params= are optional; see =src/main.rs= for
+the defaults. Frecency and query-history tracking are on by default, stored as
+LMDB databases in =$XDG_DATA_HOME/fff-bg/= (override with =FFF_BG_FRECENCY_DB= /
+=FFF_BG_QUERY_DB=).
+
+* Implementation sketch
+
+- Rust binary (=src/main.rs=) wrapping =fff-search='s =FilePicker= with mmap
+  content caching, file watching, and git-aware ranking (=FFFMode::Ai=).
+- Unix domain socket with concurrent connection handling; each request is one
+  JSON line; =shutdown= replies with nothing and exits the accept loop.
+- Frecency (=FrecencyTracker=) and query history (=QueryTracker=) persist in
+  LMDB, boosting ranking across runs.
+- =tests/daemon.rs= spawns the real binary and exercises the protocol
+  end-to-end; =nix flake check= builds and runs everything on a clean machine.

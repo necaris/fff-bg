@@ -1,6 +1,6 @@
--- FFF worker bridge. The worker speaks newline-delimited JSON over a Unix
+-- FFF daemon bridge. The daemon speaks newline-delimited JSON over a Unix
 -- socket; one connection per request, so there is nothing to correlate and
--- no shared mutable state. The worker itself is spawned via jobstart with
+-- no shared mutable state. The daemon itself is spawned via jobstart with
 -- argv (no shell), stdout discarded, stderr appended to err.log.
 local STATE_DIR_PARENT = maki.env.state_dir() or "/tmp"
 
@@ -20,10 +20,10 @@ local SOCK = STATE_DIR .. "/fff-bg.sock"
 local ERR_LOG = STATE_DIR .. "/err.log"
 local JOB_NAME = "fff-bg-" .. hash
 
-local worker_job = nil
+local daemon_job = nil
 
 -- Resolution order: $FFF_BG_BIN, then "fff-bg" from PATH.
-local function worker_bin()
+local function daemon_bin()
     local ok, v = pcall(maki.uv.os_getenv, "FFF_BG_BIN")
     if ok and v and v ~= "" then
         return v
@@ -32,15 +32,15 @@ local function worker_bin()
 end
 
 local function on_exit(_, code)
-    worker_job = nil
+    daemon_job = nil
     maki.log.debug("fff-bg exited with code " .. tostring(code))
 end
 
-local function start_worker()
+local function start_daemon()
     maki.fs.mkdir(STATE_DIR, { parents = true })
-    -- A stale socket from a dead worker is fine: the worker unlinks it before
+    -- A stale socket from a dead daemon is fine: the daemon unlinks it before
     -- binding. A stale *job* is not fine: jobfind will have returned nil above.
-    local id, err = maki.fn.jobstart({ worker_bin(), "--socket", SOCK, cwd }, {
+    local id, err = maki.fn.jobstart({ daemon_bin(), "--socket", SOCK, cwd }, {
         env = { FFF_ENABLE_HOME_DIR_SCANNING = "1" },
         name = JOB_NAME,
         scope = "plugin",
@@ -50,9 +50,9 @@ local function start_worker()
     if not id then
         return nil, "failed to start fff-bg (is it on PATH, or set FFF_BG_BIN?): " .. tostring(err)
     end
-    worker_job = id
+    daemon_job = id
     -- Wait until the socket accepts connections. A stale socket file can exist
-    -- before the new worker has removed it and bound its listener.
+    -- before the new daemon has removed it and bound its listener.
     for _ = 1, 60 do
         local conn = maki.net.connect_unix(SOCK, { timeout = 1 })
         if conn then
@@ -67,34 +67,34 @@ local function start_worker()
     return nil, "timed out waiting for " .. SOCK .. " (see " .. ERR_LOG .. ")"
 end
 
-local function ensure_worker()
-    if worker_job then
+local function ensure_daemon()
+    if daemon_job then
         if maki.fn.jobfind(JOB_NAME) then
             return true
         end
-        worker_job = nil
+        daemon_job = nil
     end
-    -- Adopt a worker we did not start (e.g. after /reload).
+    -- Adopt a daemon we did not start (e.g. after /reload).
     local job = maki.fn.jobfind(JOB_NAME)
     if job then
-        worker_job = job
+        daemon_job = job
         return true
     end
-    return start_worker()
+    return start_daemon()
 end
 
 -- One request per connection: the connection is the correlation, no ids to track.
 local function call(method, params, retried)
-    local ok, err = ensure_worker()
+    local ok, err = ensure_daemon()
     if not ok then
         return nil, err
     end
 
     local conn, cerr = maki.net.connect_unix(SOCK, { timeout = 5 })
     if not conn then
-        -- Possibly a stale job entry; drop it and retry once with a fresh worker.
+        -- Possibly a stale job entry; drop it and retry once with a fresh daemon.
         if not retried then
-            worker_job = nil
+            daemon_job = nil
             return call(method, params, true)
         end
         return nil, "cannot connect to fff-bg: " .. tostring(cerr)
@@ -156,7 +156,7 @@ end
 maki.api.register_tool({
     name = "fffind",
     kind = "search",
-    description = "Fuzzy-search indexed project files with FFF (persistent worker).",
+    description = "Fuzzy-search indexed project files with FFF (persistent daemon).",
     schema = {
         type = "object",
         properties = {
@@ -184,7 +184,7 @@ maki.api.register_tool({
 maki.api.register_tool({
     name = "ffgrep",
     kind = "search",
-    description = "Search indexed file contents with FFF (persistent worker).",
+    description = "Search indexed file contents with FFF (persistent daemon).",
     schema = {
         type = "object",
         properties = {
